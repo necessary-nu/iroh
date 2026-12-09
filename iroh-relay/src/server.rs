@@ -1374,14 +1374,12 @@ mod tests {
         DnsResolver::new()
     }
 
-    fn ring_config() -> rustls::ClientConfig {
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth()
+    fn client_tls_config() -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(default_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth()
     }
 
     #[tokio::test]
@@ -1416,7 +1414,7 @@ mod tests {
         let url = format!("http://{}", server.http_addr().unwrap());
 
         let client = reqwest::Client::builder()
-            .use_preconfigured_tls(ring_config())
+            .use_preconfigured_tls(client_tls_config())
             .build()
             .unwrap();
         let response = client.get(&url).send().await.unwrap();
@@ -1433,7 +1431,7 @@ mod tests {
         let challenge = "123az__.";
 
         let client = reqwest::Client::builder()
-            .use_preconfigured_tls(ring_config())
+            .use_preconfigured_tls(client_tls_config())
             .build()
             .unwrap();
         let response = client
@@ -1858,13 +1856,17 @@ mod tests {
     }
 
     /// A client that only offers X25519 can still connect to a relay server.
-    #[cfg(feature = "tls-ring")]
     #[tokio::test]
     #[traced_test]
     async fn test_https_key_exchange_classical_client() -> Result {
+        let provider = Arc::unwrap_or_clone(default_provider());
         let provider = rustls::crypto::CryptoProvider {
-            kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
-            ..rustls::crypto::ring::default_provider()
+            kx_groups: provider
+                .kx_groups
+                .into_iter()
+                .filter(|group| group.name() == rustls::NamedGroup::X25519)
+                .collect(),
+            ..provider
         };
         assert_eq!(
             https_key_exchange_group(provider).await?,

@@ -187,8 +187,8 @@ impl ServerHandle {
 /// use webpki_types::{CertificateDer, PrivateKeyDer};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// // Set ring as the process-level default crypto provider
-/// rustls::crypto::ring::default_provider()
+/// // Set iroh-relay's default crypto provider as the process-level default
+/// Arc::unwrap_or_clone(iroh_relay::tls::default_provider())
 ///     .install_default()
 ///     .ok();
 /// // Generate a self-signed certificate for testing
@@ -236,8 +236,8 @@ impl TlsConfig {
     /// use webpki_types::{CertificateDer, PrivateKeyDer};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// // Set ring as the process-level default crypto provider
-    /// rustls::crypto::ring::default_provider()
+    /// // Set iroh-relay's default crypto provider as the process-level default
+    /// Arc::unwrap_or_clone(iroh_relay::tls::default_provider())
     ///     .install_default()
     ///     .ok();
     /// // Generate a self-signed certificate for testing
@@ -1537,14 +1537,12 @@ mod tests {
         let rustls_certificate = cert.cert.der().clone();
         let rustls_key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("protocols supported by ring")
-        .with_no_client_auth()
-        .with_single_cert(vec![(rustls_certificate)], rustls_key.into())
-        .expect("cert is right");
+        let config = rustls::ServerConfig::builder_with_provider(default_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocols supported by the default provider")
+            .with_no_client_auth()
+            .with_single_cert(vec![(rustls_certificate)], rustls_key.into())
+            .expect("cert is right");
 
         TlsConfig::new(Arc::new(config))
     }

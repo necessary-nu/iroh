@@ -99,7 +99,7 @@ async fn serve_hyper() -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
 #[tokio::test]
 #[traced_test]
 async fn relay_embed_hyper() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = Arc::unwrap_or_clone(default_provider()).install_default();
     let (addr, _guard) = serve_hyper().await?;
 
     let res = reqwest::get(format!("http://{addr}/ping"))

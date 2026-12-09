@@ -215,7 +215,7 @@ async fn handle_relay_websocket(
 #[tokio::test]
 #[traced_test]
 async fn relay_embed_axum() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = Arc::unwrap_or_clone(default_provider()).install_default();
     let (addr, _guard) = serve_axum().await?;
 
     let resp = reqwest::get(format!("http://{addr}/ping"))
