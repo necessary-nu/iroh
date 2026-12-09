@@ -2430,8 +2430,7 @@ dependencies = [
 [[package]]
 name = "iroh-metrics"
 version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e136dab0f56d67ae1e8e4de75f84e271b6b2ccf0cdbed1be79936783247c1590"
+source = "git+https://github.com/necessary-nu/iroh-metrics?rev=95e7b3a0abf181d4d726f7c45004337b74beb8d8#95e7b3a0abf181d4d726f7c45004337b74beb8d8"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2453,13 +2452,12 @@ dependencies = [
 [[package]]
 name = "iroh-metrics-derive"
 version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ae5f0c4405d1fbc9fb16ff422ca40620e93dc36c30ecaba0c2aee3992b7bd48"
+source = "git+https://github.com/necessary-nu/iroh-metrics?rev=95e7b3a0abf181d4d726f7c45004337b74beb8d8#95e7b3a0abf181d4d726f7c45004337b74beb8d8"
 dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
