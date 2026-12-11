@@ -3177,7 +3177,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.6.0"
-source = "git+https://github.com/n0-computer/noq?branch=main#0c53d8f4843f556d9668fbe44eb2276e23eb11c1"
+source = "git+https://github.com/necessary-nu/noq?rev=182dae91feca829bfa10a501497cf8ca7374da18#182dae91feca829bfa10a501497cf8ca7374da18"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3198,7 +3198,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.6.0"
-source = "git+https://github.com/n0-computer/noq?branch=main#0c53d8f4843f556d9668fbe44eb2276e23eb11c1"
+source = "git+https://github.com/necessary-nu/noq?rev=182dae91feca829bfa10a501497cf8ca7374da18#182dae91feca829bfa10a501497cf8ca7374da18"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -3228,7 +3228,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.6.0"
-source = "git+https://github.com/n0-computer/noq?branch=main#0c53d8f4843f556d9668fbe44eb2276e23eb11c1"
+source = "git+https://github.com/necessary-nu/noq?rev=182dae91feca829bfa10a501497cf8ca7374da18#182dae91feca829bfa10a501497cf8ca7374da18"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -4895,7 +4895,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
