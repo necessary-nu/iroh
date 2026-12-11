@@ -199,6 +199,9 @@ pub(crate) struct Options {
 
     /// Explicitly configured external addresses to advertise.
     pub(crate) configured_addrs: BTreeSet<SocketAddr>,
+
+    /// The largest UDP payload to receive, if not noq's default.
+    pub(crate) max_udp_payload_size: Option<u16>,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -866,6 +869,8 @@ pub enum BindError {
         #[error(from)]
         source: tls::TlsConfigError,
     },
+    #[error("The maximum UDP payload size must be between 1200 and 65527 bytes")]
+    InvalidMaxUdpPayloadSize,
 }
 
 impl EndpointInner {
@@ -893,6 +898,7 @@ impl EndpointInner {
             net_report_config,
             static_config,
             configured_addrs,
+            max_udp_payload_size,
         } = opts;
 
         let address_lookup =
@@ -1021,6 +1027,11 @@ impl EndpointInner {
         // through to noq. We set the first byte of the packet to zero, which makes noq ignore
         // the packet if grease_quic_bit is set to false.
         endpoint_config.grease_quic_bit(false);
+        if let Some(size) = max_udp_payload_size {
+            endpoint_config
+                .max_udp_payload_size(size)
+                .map_err(|_| e!(BindError::InvalidMaxUdpPayloadSize))?;
+        }
 
         let local_addrs_watch = transports.local_addrs_watch();
         let transports_network_change = transports.create_network_change_sender();
@@ -2213,6 +2224,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            max_udp_payload_size: None,
         }
     }
 
@@ -2630,6 +2642,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            max_udp_payload_size: None,
         };
         let sock = EndpointInner::bind(opts).await?;
         Ok(sock)

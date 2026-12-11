@@ -151,6 +151,7 @@ pub struct Builder {
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     configured_addrs: BTreeSet<SocketAddr>,
+    max_udp_payload_size: Option<u16>,
 }
 
 impl From<RelayMode> for Option<TransportConfig> {
@@ -220,6 +221,7 @@ impl Builder {
             net_report_config: Default::default(),
             crypto_provider: None,
             configured_addrs: Default::default(),
+            max_udp_payload_size: None,
         }
     }
 
@@ -287,6 +289,7 @@ impl Builder {
             net_report_config: self.net_report_config,
             static_config,
             configured_addrs: self.configured_addrs,
+            max_udp_payload_size: self.max_udp_payload_size,
         };
 
         let inner = socket::EndpointInner::bind(sock_opts)
@@ -707,6 +710,24 @@ impl Builder {
     /// and maintaining direct connections.
     pub fn transport_config(mut self, transport_config: QuicTransportConfig) -> Self {
         self.transport_config = transport_config;
+        self
+    }
+
+    /// Sets the largest UDP payload this endpoint receives, in bytes.
+    ///
+    /// Peers learn it as the QUIC `max_udp_payload_size` transport parameter, and MTU discovery
+    /// never raises a path's packets above it. It also sizes the receive buffers. The default
+    /// is 1472: a 1500-byte Ethernet MTU less the IPv4 and UDP headers.
+    ///
+    /// On links with a larger MTU, such as jumbo-frame LANs, set it from the link's MTU: less 28
+    /// bytes when the endpoint uses only IPv4, less 48 when it also uses IPv6, whose header is
+    /// 20 bytes longer. MTU discovery searches only up to
+    /// [`MtuDiscoveryConfig::upper_bound`], so raise that in the [`QuicTransportConfig`] too.
+    ///
+    /// [`Builder::bind`] fails with [`BindError::InvalidMaxUdpPayloadSize`] unless it is between
+    /// 1200 and 65527.
+    pub fn max_udp_payload_size(mut self, size: u16) -> Self {
+        self.max_udp_payload_size = Some(size);
         self
     }
 
@@ -2182,7 +2203,8 @@ mod tests {
         address_lookup::memory::MemoryLookup,
         endpoint::{
             ApplicationClose, BindError, BindOpts, ConnectError, ConnectOptions,
-            ConnectWithOptsError, Connection, ConnectionError, PathEvent, PathEventStream, presets,
+            ConnectWithOptsError, Connection, ConnectionError, MtuDiscoveryConfig, PathEvent,
+            PathEventStream, QuicTransportConfig, presets,
         },
         protocol::{AcceptError, ProtocolHandler, Router},
         test_utils::{
@@ -2574,6 +2596,76 @@ mod tests {
             ConnectionError::ApplicationClosed(ApplicationClose { .. })
         ));
 
+        Ok(())
+    }
+
+    /// Binds an endpoint on IPv4 loopback, whose MTU is 64 KiB, that takes UDP payloads of up
+    /// to `max_udp_payload_size` and searches for a path MTU up to that size.
+    async fn bind_loopback(max_udp_payload_size: u16) -> Result<Endpoint> {
+        let mut mtud = MtuDiscoveryConfig::default();
+        mtud.upper_bound(max_udp_payload_size);
+        let transport = QuicTransportConfig::builder()
+            .mtu_discovery_config(Some(mtud))
+            .build();
+        let ep = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .max_udp_payload_size(max_udp_payload_size)
+            .transport_config(transport)
+            .bind()
+            .await?;
+        Ok(ep)
+    }
+
+    /// MTU discovery finds a path's jumbo size once both ends take payloads that large.
+    #[tokio::test]
+    #[traced_test]
+    async fn max_udp_payload_size_lets_mtu_discovery_pass_1472() -> Result {
+        const PAYLOAD: u16 = 8952;
+        let server = bind_loopback(PAYLOAD).await?;
+        let client = bind_loopback(PAYLOAD).await?;
+        let server_addr = server.addr();
+        let accept = tokio::spawn(async move {
+            let conn = server.accept().await.anyerr()?.await.anyerr()?;
+            let datagram = conn.read_datagram().await.anyerr()?;
+            n0_error::Ok((server, datagram.len()))
+        });
+
+        let conn = client.connect(server_addr, TEST_ALPN).await?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let size = loop {
+            let size = conn.max_datagram_size().unwrap_or(0);
+            // Within MTU discovery's default minimum change of the upper bound.
+            if size + 20 >= usize::from(PAYLOAD) - 38 {
+                break size;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the path carries only {size} bytes"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        };
+        conn.send_datagram(vec![0; size].into()).anyerr()?;
+        let (_server, received) = accept.await.anyerr()??;
+        assert_eq!(received, size);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn max_udp_payload_size_out_of_range_refuses_bind() -> Result {
+        for size in [1199, 65528] {
+            let res = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+                .max_udp_payload_size(size)
+                .bind()
+                .await;
+            assert_matches!(res, Err(BindError::InvalidMaxUdpPayloadSize { .. }));
+        }
         Ok(())
     }
 
