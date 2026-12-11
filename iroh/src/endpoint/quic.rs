@@ -409,6 +409,24 @@ impl QuicTransportConfigBuilder {
         self
     }
 
+    /// Whether to drop the outgoing datagrams still buffered when the connection's datagrams
+    /// start leaving on another path.
+    ///
+    /// iroh sends a connection's data on its selected path. When `true`, datagrams buffered
+    /// while one path was selected are dropped, rather than sent, once datagrams would leave on
+    /// another: on a switch between a relay and a direct path, or between direct paths. noq
+    /// drops them when it first schedules datagrams on the new path, so none leave on it
+    /// before the application hears of the switch from [`Connection::path_events`]. The number
+    /// dropped is in [`ConnectionStats::datagrams_dropped_on_path_switch`].
+    ///
+    /// Defaults to `false`.
+    ///
+    /// [`Connection::path_events`]: crate::endpoint::Connection::path_events
+    pub fn drop_datagrams_on_path_switch(mut self, value: bool) -> Self {
+        self.0.drop_datagrams_on_path_switch(value);
+        self
+    }
+
     /// How to construct new `congestion::Controller`s.
     ///
     /// Typically the refcounted configuration of a `congestion::Controller`,

@@ -2669,6 +2669,69 @@ mod tests {
         Ok(())
     }
 
+    /// When the connection moves from the relay path to a direct one, the datagrams buffered
+    /// for the relay path are dropped rather than sent on the direct path.
+    #[tokio::test]
+    #[traced_test]
+    async fn datagrams_dropped_on_switch_from_relay() -> Result {
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        let transport = QuicTransportConfig::builder()
+            .drop_datagrams_on_path_switch(true)
+            .build();
+        let bind = |seed: u64| {
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+            Endpoint::builder(presets::Minimal)
+                .secret_key(SecretKey::from_bytes(&rng.random()))
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .transport_config(transport.clone())
+                .bind()
+        };
+        let server = bind(1).await?;
+        server.online().await;
+        let mut server_addr = server.addr();
+        server_addr.addrs.retain(|addr| addr.is_relay());
+        let accept = tokio::spawn(async move {
+            let conn = server.accept().await.anyerr()?.await.anyerr()?;
+            while conn.read_datagram().await.is_ok() {}
+            n0_error::Ok(server)
+        });
+
+        let client = bind(0).await?;
+        let conn = client.connect(server_addr, TEST_ALPN).await?;
+        let flood = async {
+            loop {
+                for _ in 0..64 {
+                    conn.send_datagram(vec![0; 1000].into()).anyerr()?;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let mut paths = conn.paths_stream();
+        let direct = paths.wait_any(|path| path.is_ip() && path.is_selected());
+        tokio::select! {
+            res = flood => return res,
+            path = direct => {
+                path.context("path stream ended")?;
+            }
+        }
+        // Keep the buffer full until noq has scheduled datagrams on the direct path.
+        let flood = async {
+            loop {
+                conn.send_datagram(vec![0; 1000].into()).anyerr()?;
+                tokio::task::yield_now().await;
+            }
+        };
+        let _: Option<Result> = time::timeout(Duration::from_millis(500), flood).await.ok();
+        assert!(conn.stats().datagrams_dropped_on_path_switch > 0);
+
+        conn.close(0u32.into(), b"done");
+        drop(accept.await.anyerr()??);
+        client.close().await;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn endpoint_two_relay_only_becomes_direct() -> Result {
