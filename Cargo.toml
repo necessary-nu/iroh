@@ -60,12 +60,13 @@ type_marked_deprecated = { required-update = "minor" }
 type_method_marked_deprecated = { required-update = "minor"}
 
 # noq main (for the `ring-ml-kem` feature) with the mesh patches of the necessary-nu fork,
-# branch `necessary/mesh`: full UDP sends, size-selective black hole detection and dropping
-# buffered datagrams on a switch of path. Pinned by revision.
+# branch `necessary/mesh`: full UDP sends, size-selective black hole detection, dropping
+# buffered datagrams on a switch of path, and no second path opened beside one whose local
+# IP a network change cleared. Pinned by revision.
 [patch.crates-io]
-noq = { git = "https://github.com/necessary-nu/noq", rev = "182dae91feca829bfa10a501497cf8ca7374da18" }
-noq-proto = { git = "https://github.com/necessary-nu/noq", rev = "182dae91feca829bfa10a501497cf8ca7374da18" }
-noq-udp = { git = "https://github.com/necessary-nu/noq", rev = "182dae91feca829bfa10a501497cf8ca7374da18" }
+noq = { git = "https://github.com/necessary-nu/noq", rev = "c46f490274661448f40d73b17dabea1ea32b5e49" }
+noq-proto = { git = "https://github.com/necessary-nu/noq", rev = "c46f490274661448f40d73b17dabea1ea32b5e49" }
+noq-udp = { git = "https://github.com/necessary-nu/noq", rev = "c46f490274661448f40d73b17dabea1ea32b5e49" }
 # iroh-metrics with a ring-free `service` feature (necessary-nu fork,
 # branch `necessary/metrics-tls-features`). Drop once an iroh-metrics
 # release contains that change.
