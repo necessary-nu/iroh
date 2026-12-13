@@ -543,6 +543,14 @@ where
         data: Datagrams,
     ) -> Result<(), ForwardPacketError> {
         self.metrics.send_packets_recv.inc();
+        if !self.guard.allow_forward(dst) {
+            debug!(
+                dst = %dst.fmt_short(),
+                "forwarding denied by access control, dropped packet"
+            );
+            self.metrics.send_packets_dropped.inc();
+            return Ok(());
+        }
         self.clients
             .send_packet(dst, data, self.guard.endpoint_id(), &self.metrics)?;
 

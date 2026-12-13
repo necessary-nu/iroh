@@ -17,6 +17,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     future::Future,
     net::SocketAddr,
     num::NonZeroU32,
@@ -352,6 +353,17 @@ pub trait AccessControl: std::fmt::Debug + Send + Sync + 'static {
     fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
         let _ = (endpoint_id, connection_id);
     }
+
+    /// Decides whether a datagram from `src` to `dst` may be forwarded.
+    ///
+    /// Called synchronously on the packet-forwarding path for every incoming
+    /// datagram frame. Returning `false` drops the packet before touching the
+    /// routing table, so neither peer learns whether the other is connected.
+    /// Defaults to allowing every pair.
+    fn allow_forward(&self, src: EndpointId, dst: EndpointId) -> bool {
+        let _ = (src, dst);
+        true
+    }
 }
 
 /// A dyn-compatible version of [`AccessControl`] that returns boxed futures.
@@ -368,6 +380,9 @@ pub trait DynAccessControl: std::fmt::Debug + Send + Sync + 'static {
 
     /// See [`AccessControl::on_disconnect`].
     fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId);
+
+    /// See [`AccessControl::allow_forward`].
+    fn allow_forward(&self, src: EndpointId, dst: EndpointId) -> bool;
 }
 
 impl<T: AccessControl> DynAccessControl for T {
@@ -381,6 +396,10 @@ impl<T: AccessControl> DynAccessControl for T {
     fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
         <Self as AccessControl>::on_disconnect(self, endpoint_id, connection_id)
     }
+
+    fn allow_forward(&self, src: EndpointId, dst: EndpointId) -> bool {
+        <Self as AccessControl>::allow_forward(self, src, dst)
+    }
 }
 
 /// An [`AccessControl`] that admits every endpoint.
@@ -392,6 +411,37 @@ pub struct AllowAll;
 impl AccessControl for AllowAll {
     async fn on_connect(&self, _request: &ClientRequest) -> Access {
         Access::Allow
+    }
+}
+
+/// An [`AccessControl`] that admits every connecting endpoint, but forwards
+/// datagrams only when either the sender or the recipient is one of the
+/// configured hub endpoints (for example, a central control plane).
+///
+/// Packets between two non-hub endpoints are dropped before touching the
+/// routing table, so the relay cannot be abused to carry third-party traffic
+/// and non-hub clients cannot probe whether another non-hub peer is connected.
+#[derive(Debug, Clone)]
+pub struct HubEndpoints {
+    hubs: HashSet<EndpointId>,
+}
+
+impl HubEndpoints {
+    /// Creates a [`HubEndpoints`] policy for the given hub endpoint IDs.
+    pub fn new(hubs: impl IntoIterator<Item = EndpointId>) -> Self {
+        Self {
+            hubs: hubs.into_iter().collect(),
+        }
+    }
+}
+
+impl AccessControl for HubEndpoints {
+    async fn on_connect(&self, _request: &ClientRequest) -> Access {
+        Access::Allow
+    }
+
+    fn allow_forward(&self, src: EndpointId, dst: EndpointId) -> bool {
+        self.hubs.contains(&src) || self.hubs.contains(&dst)
     }
 }
 
@@ -463,6 +513,13 @@ impl OnDisconnectGuard {
     /// Returns the [`ConnectionId`] of the guarded connection.
     pub fn connection_id(&self) -> ConnectionId {
         self.connection_id
+    }
+
+    /// Returns whether this connection may forward a datagram to `dst`.
+    pub(crate) fn allow_forward(&self, dst: EndpointId) -> bool {
+        self.access
+            .as_ref()
+            .is_none_or(|access| access.allow_forward(self.endpoint_id, dst))
     }
 }
 
@@ -1872,6 +1929,151 @@ mod tests {
             https_key_exchange_group(provider).await?,
             rustls::NamedGroup::X25519
         );
+        Ok(())
+    }
+
+    /// Verifies that [`HubEndpoints`] forwards traffic to and from a configured
+    /// hub endpoint, drops traffic between two non-hub endpoints, and does not
+    /// emit `EndpointGone` between non-hub peers that attempted to talk.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_hub_endpoints_restricts_forwarding() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42u64);
+        let hub_secret = SecretKey::from_bytes(&rng.random());
+        let hub_key = hub_secret.public();
+        let a_secret = SecretKey::from_bytes(&rng.random());
+        let a_key = a_secret.public();
+        let b_secret = SecretKey::from_bytes(&rng.random());
+        let b_key = b_secret.public();
+
+        let client_config = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.key_cache_capacity = Some(1024);
+        relay.access = Arc::new(super::HubEndpoints::new([hub_key]));
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?;
+
+        let relay_url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let resolver = dns_resolver();
+
+        let mut client_hub = ClientBuilder::new(relay_url.clone(), hub_secret, resolver.clone())
+            .tls_client_config(client_config.clone())
+            .connect()
+            .await?;
+        let mut client_a = ClientBuilder::new(relay_url.clone(), a_secret, resolver.clone())
+            .tls_client_config(client_config.clone())
+            .connect()
+            .await?;
+        let mut client_b = ClientBuilder::new(relay_url, b_secret, resolver)
+            .tls_client_config(client_config)
+            .connect()
+            .await?;
+
+        // Non-hub A -> Hub: allowed.
+        let msg_a_to_hub = Datagrams::from(&b"from a to hub"[..]);
+        client_a
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: hub_key,
+                datagrams: msg_a_to_hub.clone(),
+            })
+            .await?;
+        let res = client_hub.next().await.unwrap()?;
+        assert_eq!(
+            res,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: a_key,
+                datagrams: msg_a_to_hub,
+            }
+        );
+
+        // Hub -> Non-hub B: allowed.
+        let msg_hub_to_b = Datagrams::from(&b"from hub to b"[..]);
+        client_hub
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: b_key,
+                datagrams: msg_hub_to_b.clone(),
+            })
+            .await?;
+        let res = client_b.next().await.unwrap()?;
+        assert_eq!(
+            res,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: hub_key,
+                datagrams: msg_hub_to_b,
+            }
+        );
+
+        // Non-hub A -> Non-hub B: dropped, and non-hub A -> A: dropped.
+        let dropped_before = server.metrics().server.send_packets_dropped.get();
+        client_a
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: b_key,
+                datagrams: Datagrams::from(&b"blocked a to b"[..]),
+            })
+            .await?;
+        client_a
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: a_key,
+                datagrams: Datagrams::from(&b"blocked self"[..]),
+            })
+            .await?;
+
+        // Send a sentinel from Hub -> B so we know the relay processed A's frames
+        // and B still never received A's packet.
+        let sentinel = Datagrams::from(&b"sentinel"[..]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client_hub
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: b_key,
+                datagrams: sentinel.clone(),
+            })
+            .await?;
+        let res = client_b.next().await.unwrap()?;
+        assert_eq!(
+            res,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: hub_key,
+                datagrams: sentinel,
+            }
+        );
+        assert!(
+            server.metrics().server.send_packets_dropped.get() >= dropped_before + 2,
+            "denied packets should be counted as dropped"
+        );
+
+        // Disconnect A: Hub receives EndpointGone(A), while B does NOT (no sent_to leak).
+        client_a.close().await?;
+        let gone = tokio::time::timeout(Duration::from_secs(2), client_hub.next())
+            .await
+            .anyerr()?
+            .unwrap()?;
+        assert_eq!(gone, RelayToClientMsg::EndpointGone(a_key));
+        let sentinel_after = Datagrams::from(&b"after disconnect"[..]);
+        client_hub
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: b_key,
+                datagrams: sentinel_after.clone(),
+            })
+            .await?;
+        let res = client_b.next().await.unwrap()?;
+        assert_eq!(
+            res,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: hub_key,
+                datagrams: sentinel_after,
+            }
+        );
+
+        client_hub.close().await?;
+        client_b.close().await?;
+        server.shutdown().await?;
         Ok(())
     }
 }

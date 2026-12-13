@@ -42,6 +42,8 @@ const X_IROH_NODE_ID_DEPRECATED: &str = "X-Iroh-NodeId";
 const ENV_HTTP_BEARER_TOKEN: &str = "IROH_RELAY_HTTP_BEARER_TOKEN";
 /// Environment variable to verify relay access (without an external auth service)
 const ENV_RELAY_ACCESS_TOKEN: &str = "IROH_RELAY_ACCESS_TOKEN";
+/// Environment variable overriding `access.hub_endpoints` (comma-separated endpoint IDs).
+const ENV_RELAY_HUB_ENDPOINTS: &str = "IROH_RELAY_HUB_ENDPOINTS";
 /// Environment variable to override the ACME directory URL.
 const ENV_ACME_URL: &str = "IROH_RELAY_ACME_URL";
 /// Environment variable to trust an additional CA for the ACME server's TLS certificate.
@@ -271,6 +273,19 @@ enum AccessConfig {
     /// access.shared_token = ["token-a", "token-b"]
     /// ```
     SharedToken(Vec<String>),
+    /// Allows any endpoint to connect, but only forwards datagrams where either the
+    /// sender or recipient is in this list (for example, a central control plane).
+    ///
+    /// The list must not be empty; can also be overridden by the comma-separated
+    /// `IROH_RELAY_HUB_ENDPOINTS` environment variable.
+    ///
+    /// # Example
+    ///
+    /// ```toml
+    /// access.hub_endpoints = ["<endpoint-id>"]
+    /// ```
+    #[serde(rename = "hub_endpoints")]
+    HubEndpoints(Vec<EndpointId>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -319,8 +334,35 @@ impl TryFrom<AccessConfig> for Arc<dyn iroh_relay::server::DynAccessControl> {
                 }
                 Ok(Arc::new(SharedTokenAccess(tokens)))
             }
+            AccessConfig::HubEndpoints(mut hubs) => {
+                if let Ok(env_hubs) = std::env::var(ENV_RELAY_HUB_ENDPOINTS) {
+                    hubs = parse_hub_endpoints_env(&env_hubs)?;
+                }
+                if hubs.is_empty() {
+                    bail_any!("access.hub_endpoints must not be empty");
+                }
+                Ok(Arc::new(relay::HubEndpoints::new(hubs)))
+            }
         }
     }
+}
+
+fn parse_hub_endpoints_env(raw: &str) -> Result<Vec<EndpointId>> {
+    let mut hubs = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            bail_any!("{ENV_RELAY_HUB_ENDPOINTS} must not be empty or contain empty entries");
+        }
+        let id: EndpointId = trimmed
+            .parse()
+            .with_std_context(|_| format!("invalid endpoint id in {ENV_RELAY_HUB_ENDPOINTS}"))?;
+        hubs.push(id);
+    }
+    if hubs.is_empty() {
+        bail_any!("{ENV_RELAY_HUB_ENDPOINTS} must not be empty");
+    }
+    Ok(hubs)
 }
 
 /// An [`AccessControl`] admitting only an allowlist of endpoints.
@@ -1099,6 +1141,38 @@ mod tests {
             AccessConfig::SharedToken(vec!["token-a".to_string(), "token-b".to_string()])
         );
 
+        let config = format!(
+            r#"
+            access.hub_endpoints = ["{endpoint_id}"]
+        "#
+        );
+        let config = Config::from_str(&config)?;
+        assert_eq!(config.access, AccessConfig::HubEndpoints(vec![endpoint_id]));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_access_hub_endpoints_validation() -> Result {
+        let config = r#"
+            access.hub_endpoints = []
+        "#;
+        let config = Config::from_str(config)?;
+        assert!(
+            build_relay_config(config).await.is_err(),
+            "empty hub_endpoints list should be rejected at startup"
+        );
+
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let a = SecretKey::from_bytes(&rng.random()).public();
+        let b = SecretKey::from_bytes(&rng.random()).public();
+        assert_eq!(
+            parse_hub_endpoints_env(&format!(" {a} , {b} "))?,
+            vec![a, b]
+        );
+        assert!(parse_hub_endpoints_env("").is_err());
+        assert!(parse_hub_endpoints_env(&format!("{a},")).is_err());
+        assert!(parse_hub_endpoints_env("not-an-endpoint-id").is_err());
         Ok(())
     }
 
