@@ -1284,6 +1284,37 @@ impl RelayService {
         &self.0.clients
     }
 
+    /// Creates a sibling [`RelayService`] sharing this service's connected-client
+    /// registry, key cache, and metrics, with its own [`AccessControl`] policy and
+    /// optional [`RelayUrls`].
+    ///
+    /// This lets an embedder serve an additional listener (for example, an
+    /// unpublished internal hub port) whose clients route seamlessly with clients
+    /// on the primary listener while using distinct admission rules or v3 URLs.
+    pub fn with_access_and_urls(
+        &self,
+        access: Arc<dyn DynAccessControl>,
+        relay_urls: Option<RelayUrls>,
+    ) -> Result<Self, MissingRelayUrls> {
+        if self.0.min_protocol_version.binds_relay_url() && relay_urls.is_none() {
+            return Err(e!(MissingRelayUrls {
+                min_protocol_version: self.0.min_protocol_version
+            }));
+        }
+        Ok(Self(Arc::new(Inner {
+            handlers: Handlers::default(),
+            headers: self.0.headers.clone(),
+            clients: self.0.clients.clone(),
+            write_timeout: self.0.write_timeout,
+            rate_limit: watch::Sender::new(*self.0.rate_limit.borrow()),
+            key_cache: self.0.key_cache.clone(),
+            access,
+            metrics: self.0.metrics.clone(),
+            min_protocol_version: self.0.min_protocol_version,
+            relay_urls: watch::Sender::new(relay_urls),
+        })))
+    }
+
     /// Handle the incoming connection.
     ///
     /// If a `tls_config` is given, will serve the connection using HTTPS, otherwise HTTP.

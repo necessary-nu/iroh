@@ -421,17 +421,35 @@ impl AccessControl for AllowAll {
 /// Packets between two non-hub endpoints are dropped before touching the
 /// routing table, so the relay cannot be abused to carry third-party traffic
 /// and non-hub clients cannot probe whether another non-hub peer is connected.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HubEndpoints {
-    hubs: HashSet<EndpointId>,
+    hubs: Arc<std::sync::RwLock<HashSet<EndpointId>>>,
 }
 
 impl HubEndpoints {
     /// Creates a [`HubEndpoints`] policy for the given hub endpoint IDs.
     pub fn new(hubs: impl IntoIterator<Item = EndpointId>) -> Self {
         Self {
-            hubs: hubs.into_iter().collect(),
+            hubs: Arc::new(std::sync::RwLock::new(hubs.into_iter().collect())),
         }
+    }
+
+    /// Adds `endpoint_id` to the set of hub endpoints allowed to relay traffic.
+    ///
+    /// Returns `true` if the endpoint was newly inserted.
+    pub fn insert(&self, endpoint_id: EndpointId) -> bool {
+        self.hubs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(endpoint_id)
+    }
+
+    /// Returns whether `endpoint_id` is currently registered as a hub.
+    pub fn contains(&self, endpoint_id: &EndpointId) -> bool {
+        self.hubs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(endpoint_id)
     }
 }
 
@@ -441,7 +459,8 @@ impl AccessControl for HubEndpoints {
     }
 
     fn allow_forward(&self, src: EndpointId, dst: EndpointId) -> bool {
-        self.hubs.contains(&src) || self.hubs.contains(&dst)
+        let hubs = self.hubs.read().unwrap_or_else(|e| e.into_inner());
+        hubs.contains(&src) || hubs.contains(&dst)
     }
 }
 
@@ -770,6 +789,8 @@ pub struct Server {
     relay_handle: Option<http_server::ServerHandle>,
     /// Handle to the relay service for runtime control.
     relay_service: Option<http_server::RelayService>,
+    /// The resolved TLS server config (including any live ACME resolver), when TLS is enabled.
+    tls_server_config: Option<Arc<rustls::ServerConfig>>,
     /// Handle to the quic server.
     quic_handle: Option<QuicServerHandle>,
     /// The main task running the server.
@@ -992,6 +1013,7 @@ impl Server {
         let relay_addr = relay_server.as_ref().map(|srv| srv.addr());
         let relay_handle = relay_server.as_ref().map(|srv| srv.handle());
         let relay_service = relay_server.as_ref().map(|srv| srv.service().clone());
+        let tls_server_config = tls_config.as_ref().map(|cfg| cfg.config.clone());
 
         let quic_server = match config.quic {
             Some(quic_config) => {
@@ -1020,6 +1042,7 @@ impl Server {
             quic_addr,
             relay_handle,
             relay_service,
+            tls_server_config,
             quic_handle,
             supervisor: AbortOnDropHandle::new(task),
             metrics,
@@ -1103,6 +1126,13 @@ impl Server {
     /// Returns a handle to the embedded [`RelayService`] for runtime control.
     pub fn relay_service(&self) -> Option<&RelayService> {
         self.relay_service.as_ref()
+    }
+
+    /// Returns the resolved [`rustls::ServerConfig`] used for HTTPS (and QUIC address discovery),
+    /// when TLS is enabled. Embedders running an additional internal listener can reuse this
+    /// config so it automatically shares any live ACME certificate renewals.
+    pub fn tls_server_config(&self) -> Option<&Arc<rustls::ServerConfig>> {
+        self.tls_server_config.as_ref()
     }
 }
 
@@ -2072,6 +2102,134 @@ mod tests {
         );
 
         client_hub.close().await?;
+        client_b.close().await?;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// Verifies that a sibling [`RelayService::with_access_and_urls`] shares the
+    /// live client routing table so a hub connecting on an internal listener can
+    /// auto-register itself in [`HubEndpoints`] and exchange traffic with public
+    /// clients while non-hub peers remain isolated from each other.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_sibling_service_auto_registers_hub() -> Result {
+        #[derive(Debug)]
+        struct HubRegisteringAccess(super::HubEndpoints);
+
+        impl AccessControl for HubRegisteringAccess {
+            async fn on_connect(&self, request: &ClientRequest) -> Access {
+                self.0.insert(request.endpoint_id());
+                Access::Allow
+            }
+
+            fn allow_forward(&self, src: EndpointId, dst: EndpointId) -> bool {
+                self.0.allow_forward(src, dst)
+            }
+        }
+
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(99u64);
+        let hub_secret = SecretKey::from_bytes(&rng.random());
+        let hub_key = hub_secret.public();
+        let a_secret = SecretKey::from_bytes(&rng.random());
+        let a_key = a_secret.public();
+        let b_secret = SecretKey::from_bytes(&rng.random());
+        let b_key = b_secret.public();
+
+        let client_config = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+
+        let hubs = super::HubEndpoints::default();
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.key_cache_capacity = Some(1024);
+        relay.access = Arc::new(hubs.clone());
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?;
+
+        let internal_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let internal_addr = internal_listener.local_addr()?;
+        let internal_service = server
+            .relay_service()
+            .unwrap()
+            .with_access_and_urls(Arc::new(HubRegisteringAccess(hubs.clone())), None)?;
+        let internal_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = internal_listener.accept().await {
+                let svc = internal_service.clone();
+                tokio::spawn(async move {
+                    svc.handle_connection(stream, None, Duration::from_secs(10))
+                        .await;
+                });
+            }
+        });
+
+        let public_url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let internal_url: RelayUrl = format!("http://{internal_addr}").parse()?;
+        let resolver = dns_resolver();
+
+        // Connect hub on the internal listener; it auto-registers.
+        let mut client_hub = ClientBuilder::new(internal_url, hub_secret, resolver.clone())
+            .tls_client_config(client_config.clone())
+            .connect()
+            .await?;
+        assert!(hubs.contains(&hub_key));
+
+        // Connect A and B on the public listener.
+        let mut client_a = ClientBuilder::new(public_url.clone(), a_secret, resolver.clone())
+            .tls_client_config(client_config.clone())
+            .connect()
+            .await?;
+        let mut client_b = ClientBuilder::new(public_url, b_secret, resolver)
+            .tls_client_config(client_config)
+            .connect()
+            .await?;
+
+        // A -> Hub works across the two listeners.
+        let msg = Datagrams::from(&b"hello hub"[..]);
+        client_a
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: hub_key,
+                datagrams: msg.clone(),
+            })
+            .await?;
+        assert_eq!(
+            client_hub.next().await.unwrap()?,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: a_key,
+                datagrams: msg,
+            }
+        );
+
+        // A -> B is still dropped.
+        client_a
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: b_key,
+                datagrams: Datagrams::from(&b"blocked"[..]),
+            })
+            .await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sentinel = Datagrams::from(&b"from hub"[..]);
+        client_hub
+            .send(ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: b_key,
+                datagrams: sentinel.clone(),
+            })
+            .await?;
+        assert_eq!(
+            client_b.next().await.unwrap()?,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: hub_key,
+                datagrams: sentinel,
+            }
+        );
+
+        internal_task.abort();
+        client_hub.close().await?;
+        client_a.close().await?;
         client_b.close().await?;
         server.shutdown().await?;
         Ok(())
