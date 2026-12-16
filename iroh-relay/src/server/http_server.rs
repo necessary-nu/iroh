@@ -24,6 +24,7 @@ use hyper::{
 use n0_error::{e, ensure, stack_error};
 use n0_future::MaybeFuture;
 use tokio::{
+    io::AsyncWriteExt as _,
     net::{TcpListener, TcpSocket, TcpStream},
     sync::{Notify, watch},
     time::Instant,
@@ -97,6 +98,13 @@ fn derive_accept_key(client_key: &HeaderValue) -> String {
 fn body_full(content: impl Into<hyper::body::Bytes>) -> BytesBody {
     Box::new(http_body_util::Full::new(content.into()))
 }
+
+/// The ALPN protocol of the TLS-ALPN-01 ACME challenge (RFC 8737).
+///
+/// A manual [`TlsConfig`] whose certificate resolver answers TLS-ALPN-01 lists it among
+/// the server config's ALPN protocols; a connection that negotiates it is closed after the
+/// handshake.
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 #[allow(clippy::result_large_err)]
 fn downcast_upgrade(upgraded: Upgraded) -> Result<(MaybeTlsStream, Bytes), ConnectionHandlerError> {
@@ -1458,10 +1466,18 @@ impl RelayServiceWithNotify {
             }
             TlsAcceptor::Manual(a) => {
                 debug!("TLS[manual]: accept");
-                let tls_stream = a
+                let mut tls_stream = a
                     .accept(stream)
                     .await
                     .map_err(|err| e!(ServeConnectionError::ManualAccept, err))?;
+                // A connection that negotiated `acme-tls/1` is an ACME CA validating a
+                // TLS-ALPN-01 challenge whose certificate the server config's resolver
+                // answered (RFC 8737): it carries no application data, so close it.
+                if tls_stream.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN) {
+                    info!("TLS[manual]: closing a TLS-ALPN-01 validation connection");
+                    tls_stream.shutdown().await.ok();
+                    return Ok(());
+                }
                 MaybeTlsStream::Tls(tls_stream)
             }
         };
@@ -2293,6 +2309,67 @@ mod tests {
 
         client.close().await?;
         server.shutdown();
+        Ok(())
+    }
+
+    /// A manual TLS config whose ALPN list includes `acme-tls/1` closes a connection that
+    /// negotiates it once the handshake completes, and serves HTTP on every other.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_manual_tls_closes_acme_tls_alpn() -> Result {
+        let subject_alt_names = vec!["localhost".to_string()];
+        let cert = rcgen::generate_simple_self_signed(subject_alt_names).unwrap();
+        let rustls_key =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut config = rustls::ServerConfig::builder_with_provider(default_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocols supported by the default provider")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], rustls_key.into())
+            .expect("cert is right");
+        config.alpn_protocols = vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
+        let mut server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
+            .tls_config(Some(TlsConfig::new(Arc::new(config))))
+            .spawn()?;
+        let addr = server.addr();
+
+        let connect = |alpn: &'static [u8]| async move {
+            let mut client = CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .unwrap();
+            client.alpn_protocols = vec![alpn.to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+            let tcp = TcpStream::connect(addr).await.anyerr()?;
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let stream = connector.connect(name, tcp).await.anyerr()?;
+            Ok::<_, n0_error::AnyError>(stream)
+        };
+
+        let mut validation = connect(ACME_TLS_ALPN).await?;
+        assert_eq!(validation.get_ref().1.alpn_protocol(), Some(ACME_TLS_ALPN));
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), validation.read_to_end(&mut buf))
+            .await
+            .anyerr()?;
+        assert!(read.as_ref().is_ok_and(|n| *n == 0), "{read:?}");
+
+        let mut browser = connect(b"http/1.1").await?;
+        browser
+            .write_all(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), browser.read_to_end(&mut answer))
+            .await
+            .anyerr()?
+            .ok();
+        assert!(
+            answer.starts_with(b"HTTP/1.1 "),
+            "{:?}",
+            String::from_utf8_lossy(&answer)
+        );
+
+        server.shutdown();
+        server.task_handle().await.std_context("join")?;
         Ok(())
     }
 }
