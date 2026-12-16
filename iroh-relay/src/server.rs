@@ -2114,6 +2114,8 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn test_sibling_service_auto_registers_hub() -> Result {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         #[derive(Debug)]
         struct HubRegisteringAccess(super::HubEndpoints);
 
@@ -2225,6 +2227,19 @@ mod tests {
                 remote_endpoint_id: hub_key,
                 datagrams: sentinel,
             }
+        );
+
+        // The sibling answers the server's routes, so the hub can probe it.
+        let mut probe = tokio::net::TcpStream::connect(internal_addr).await?;
+        probe
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut answer = Vec::new();
+        probe.read_to_end(&mut answer).await?;
+        assert!(
+            answer.starts_with(b"HTTP/1.1 200 "),
+            "{:?}",
+            String::from_utf8_lossy(&answer)
         );
 
         internal_task.abort();

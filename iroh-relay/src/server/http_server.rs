@@ -726,7 +726,7 @@ impl RelayServiceBuilder {
             }));
         }
         Ok(RelayService(Arc::new(Inner {
-            handlers: self.handlers,
+            handlers: Arc::new(self.handlers),
             headers: self.headers,
             clients: Clients::default(),
             write_timeout: SERVER_WRITE_TIMEOUT,
@@ -742,7 +742,8 @@ impl RelayServiceBuilder {
 
 #[derive(Debug)]
 struct Inner {
-    handlers: Handlers,
+    /// Shared with sibling services, so every listener answers the same routes.
+    handlers: Arc<Handlers>,
     headers: HeaderMap,
     clients: Clients,
     write_timeout: Duration,
@@ -1293,8 +1294,12 @@ impl RelayService {
     }
 
     /// Creates a sibling [`RelayService`] sharing this service's connected-client
-    /// registry, key cache, and metrics, with its own [`AccessControl`] policy and
-    /// optional [`RelayUrls`].
+    /// registry, request handlers, key cache, and metrics, with its own
+    /// [`AccessControl`] policy and optional [`RelayUrls`].
+    ///
+    /// The sibling answers the same routes as this service (`/ping` among them when
+    /// the [`Server`](super::Server) built it), so clients on its listener can run
+    /// HTTPS latency probes against it.
     ///
     /// This lets an embedder serve an additional listener (for example, an
     /// unpublished internal hub port) whose clients route seamlessly with clients
@@ -1310,7 +1315,7 @@ impl RelayService {
             }));
         }
         Ok(Self(Arc::new(Inner {
-            handlers: Handlers::default(),
+            handlers: Arc::clone(&self.0.handlers),
             headers: self.0.headers.clone(),
             clients: self.0.clients.clone(),
             write_timeout: self.0.write_timeout,
